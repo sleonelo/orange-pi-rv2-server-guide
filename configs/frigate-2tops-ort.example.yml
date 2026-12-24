@@ -1,0 +1,70 @@
+mqtt:
+  enabled: true
+  host: 127.0.0.1
+  port: 1883
+  topic_prefix: frigate
+  user: MQTT_USER
+  password: MQTT_PASSWORD
+
+detectors:
+  spacemit_ort:
+    type: onnx
+
+model:
+  model_type: yolo-generic
+  labelmap_path: /labelmap.txt
+  path: /media/models/yolov8n_320.q.onnx
+  width: 320
+  height: 320
+  input_tensor: nchw
+  input_pixel_format: rgb
+  input_dtype: float
+
+ffmpeg:
+  input_args: preset-rtsp-restream
+  hwaccel_args:
+    - -c:v
+    - h264_stcodec
+
+record:
+  enabled: false
+
+snapshots:
+  enabled: true
+  bounding_box: true
+  retain:
+    default: 3
+
+detect:
+  width: 768
+  height: 432
+  fps: 5
+  enabled: true
+
+objects:
+  track:
+    - person
+    - cat
+    - dog
+    - bicycle
+    - motorcycle
+
+go2rtc:
+  streams:
+    front_door:
+      - rtsp://CAMERA_USER:CAMERA_PASS@192.168.1.101:554/Streaming/Channels/101
+    front_door_sub:
+      - rtsp://CAMERA_USER:CAMERA_PASS@192.168.1.101:554/Streaming/Channels/102
+
+cameras:
+  front_door:
+    enabled: true
+    ffmpeg:
+      inputs:
+        - path: rtsp://127.0.0.1:8554/front_door_sub
+          roles:
+            - detect
+    live:
+      streams:
+        front_door: front_door
+        front_door_sub: front_door_sub

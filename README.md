@@ -238,3 +238,30 @@ Orange Pi RV2 - VPU Monitor (Linlon-V5 / mvx 0x56635002) | Temp: 57.0°C / 55.0�
   CMA Pool   : [||||||||||||||||||||||||  98.5%]  378.2/  384 MiB (5.8 MiB libres + cache reclamable)
   RAM Host   : [|||||||||||||||||||.....  78.9%]    3006 /  3810 MiB
 ```
+
+---
+
+## 11. Repository Assets & Pre-Built Docker Images
+
+| Path | Description |
+| :--- | :--- |
+| [`tools/vputop.py`](tools/vputop.py) | `htop`-style live monitor for SpacemiT K1 Linlon-V5 VPU & `/dev/tcm` |
+| [`drivers/6.6.63-ky/`](drivers/6.6.63-ky/) | Pre-compiled `gasket.ko` & `apex.ko` (`vermagic: 6.6.63-ky SMP preempt mod_unload riscv`) |
+| [`docker/frigate/`](docker/frigate/) | `Dockerfile.riscv64`, `requirements-riscv64.txt`, and `ffmpeg-stcodec-wrapper.sh` (`pipe:3` fix) |
+| [`bin-riscv64/`](bin-riscv64/) | `tflite_runtime 2.19.1` (`cp312` wheel), `libedgetpu.so.1.0` (throttled/direct), `go2rtc`, `tempio` |
+| [`models/`](models/) | `yolov8n_320.q.onnx` (320×320 INT8 for 2 TOPS), `yolov9-s-relu6-best_320_int8_edgetpu.tflite`, `labels-coco17.txt` |
+| [`configs/`](configs/) | `99-vpu-cma.conf` sysctl and sanitized example Frigate configs for Coral + VPU and 2 TOPS ORT + VPU |
+
+### Pre-Built `riscv64` Docker Images (GHCR)
+
+```bash
+# Home Assistant 2026.12.3 (riscv64)
+docker pull ghcr.io/sleonelo/homeassistant-riscv64:2026.12.3
+
+# Frigate 0.18.4-lite + Linlon-V5 VPU (h264_stcodec + Coral support)
+docker pull ghcr.io/sleonelo/frigate-riscv64:0.18.4-lite-vpu
+
+# Frigate 0.18.4-lite + Linlon-V5 VPU + SpacemiT 2 TOPS AI (SpaceMITExecutionProvider)
+docker pull ghcr.io/sleonelo/frigate-riscv64:0.18.4-lite-vpu-ort
+```
+
