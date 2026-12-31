@@ -1,8 +1,28 @@
 # Orange Pi RV2 (SpacemiT K1 / Ky X1 `riscv64`) — Production Home Server, Home Assistant, Frigate NVR, Hardware VPU & 2 TOPS / Coral AI Guide
 
+[![CI — Integrity, Lint & Tests](https://github.com/sleonelo/orange-pi-rv2-server-guide/actions/workflows/ci.yml/badge.svg)](https://github.com/sleonelo/orange-pi-rv2-server-guide/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Target: riscv64 / 6.6.63-ky](https://img.shields.io/badge/Target-Orange%20Pi%20RV2%20%7C%206.6.63--ky-orange.svg)](#hardware--kernel-compatibility-scope)
+
 A complete, field-tested engineering guide to running a full smart-home, networking, and AI NVR stack on the **Orange Pi RV2** (`riscv64`, SpacemiT K1 / Ky X1 8-core SoC, 4 GB RAM, NVMe boot, hardware Linlon-V5 VPU, integrated 2 TOPS AI, and dual M.2 M-Key PCIe slots).
 
 > **Why this guide exists:** While `riscv64` SBCs lack pre-built upstream Docker images for applications like Home Assistant and Frigate NVR—and vendor multimedia/AI stacks require specific library combinations—the Orange Pi RV2 is remarkably capable once properly compiled and tuned. Every version, workaround, and benchmark in this document was verified on live hardware running Ubuntu 24.04 (`noble`) with kernel `6.6.63-ky`.
+
+### Hardware & Kernel Compatibility Scope
+
+> [!IMPORTANT]
+> **Read before using on other RISC-V boards:** Pre-compiled kernel modules and vendor multimedia/TCM recipes are tightly coupled to the **Orange Pi RV2 (SpacemiT K1 / Ky X1)** and kernel **`6.6.63-ky` (`PAGE_SIZE=4096`)**. Do not load `.ko` modules on a different kernel version without recompiling.
+
+| Component Group | Orange Pi RV2 (`6.6.63-ky`) | Other SpacemiT K1 Boards (e.g. BPI-F3) | Generic Ubuntu 24.04 `riscv64` SBCs |
+| :--- | :---: | :---: | :---: |
+| Coral M.2 kernel modules (`drivers/6.6.63-ky/*.ko`) | Ready to install (`install-coral-m2.sh`) | Recompile for board kernel | Recompile for board kernel (`4 KB` page size required) |
+| Linlon-V5 VPU (`h264_stcodec`, `preset-spacemit-h264`, `vputop`) | Verified | Compatible (SpacemiT MPP) | Not applicable (SoC-specific VPU) |
+| 2 TOPS AI (`SpaceMITExecutionProvider`, `/dev/tcm`, `facenet.onnx`) | Verified | Compatible (SpacemiT TCM) | Falls back to ORT `CPUExecutionProvider` |
+| `bin-riscv64/*` (`cv2 4.10.0`, `libedgetpu`, `tflite_runtime`, `vec0.so`) | Verified | Compatible | Compatible (Ubuntu 24.04 / Python 3.12) |
+| Accelerated Audio (`yamnet_qdq_int8.onnx` + `patches/audio.py`) | Verified (`10×–14×` w/ RVV 1.0) | Compatible | Compatible (RVV 1.0 recommended) |
+| Reproducible Frigate builder (`docker/frigate/build.sh`) | Verified | Compatible | Compatible |
+
+All pre-compiled binaries, drivers, and models are SHA256-verified in [`SHA256SUMS`](SHA256SUMS), documented in [`PROVENANCE.md`](PROVENANCE.md), and tested automatically on every push in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
 ---
 
@@ -101,7 +121,18 @@ Upstream Home Assistant Container images do not target `linux/riscv64`. To run *
 
 ## 6. Compiling Frigate `0.18.4` for `riscv64`
 
-Frigate `0.18.4` has no official `riscv64` image. We built `frigate-riscv64:0.18.4-lite` from upstream `v0.18.4` using a tailored `Dockerfile.riscv64`:
+Frigate `0.18.4` has no official `riscv64` image. We built `frigate-riscv64:0.18.4-lite` from upstream `v0.18.4` using [`docker/frigate/Dockerfile.riscv64`](docker/frigate/Dockerfile.riscv64) and a reproducible build wrapper ([`docker/frigate/build.sh`](docker/frigate/build.sh)).
+
+### Reproducible Build from a Clean Clone
+Because `Dockerfile.riscv64` builds on top of the upstream `blakeblackshear/frigate` (`v0.18.4`) source tree (`docker/main/`, `frigate/`, `migrations/`, `web/dist/`), run the wrapper script from the root of this repository to assemble the complete build context, verify `SHA256SUMS`, compile the web UI on the host, and invoke `docker buildx`:
+
+```bash
+# Prepare context + build linux/riscv64 Docker image end-to-end
+./docker/frigate/build.sh --tag frigate-riscv64:0.18.4-lite
+
+# Or only stage the verified build context without invoking docker buildx
+./docker/frigate/build.sh --prepare-only
+```
 
 ### Key Build Adaptations
 1. **System Python Packages over Pip Source Builds:**
@@ -241,7 +272,18 @@ There are two ways to solve this:
 By default, Frigate's `model_size: small` runs `facenet.tflite` on CPU via `tflite_runtime`, which lacks RVV INT8 acceleration on `riscv64`.
 
 **Solution ([`docker/frigate/patches/face_embedding.py`](docker/frigate/patches/face_embedding.py)):**
-Mount `face_embedding.py` at `/opt/frigate/frigate/embeddings/onnx/face_embedding.py` and place `facenet.onnx` in `/config/model_cache/facedet/facenet.onnx`. The patch switches `FaceNetEmbedding` from `tflite_runtime` to Frigate's ONNX runner:
+Mount `face_embedding.py` at `/opt/frigate/frigate/embeddings/onnx/face_embedding.py` and download the converted `facenet.onnx` (`89.6 MiB`, published as a GitHub Release asset to keep git lightweight) into `/config/model_cache/facedet/facenet.onnx`:
+
+```bash
+mkdir -p /opt/frigate/config/model_cache/facedet
+curl -fsSL -o /opt/frigate/config/model_cache/facedet/facenet.onnx \
+  https://github.com/sleonelo/orange-pi-rv2-server-guide/releases/download/v1.0-riscv64-models/facenet.onnx
+curl -fsSL \
+  https://github.com/sleonelo/orange-pi-rv2-server-guide/releases/download/v1.0-riscv64-models/facenet.onnx.sha256 \
+  | (cd /opt/frigate/config/model_cache/facedet && sha256sum -c -)
+```
+
+The patch switches `FaceNetEmbedding` from `tflite_runtime` to Frigate's ONNX runner:
 
 ```python
 self.runner = get_optimized_runner(
@@ -377,14 +419,17 @@ Orange Pi RV2 - VPU Monitor (Linlon-V5 / mvx 0x56635002) | Temp: 57.0°C / 55.0�
 
 | Path | Description |
 | :--- | :--- |
+| [`LICENSE`](LICENSE) & [`PROVENANCE.md`](PROVENANCE.md) | MIT license for original docs/scripts/tests + full upstream provenance and third-party license table for every binary and model |
+| [`SHA256SUMS`](SHA256SUMS) | Complete SHA256 integrity manifest covering all 14 pre-compiled binaries, kernel modules, and ML models (verified in CI) |
+| [`tests/test_repo.py`](tests/test_repo.py) & [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Automated CI verifying SHA256 checksums, `EM_RISCV` ELF headers, kernel `vermagic`, end-to-end YAMNet ONNX inference, protobuf wire format, shellcheck, YAML configs, and README links |
 | [`tools/vputop.py`](tools/vputop.py) | `htop`-style live monitor for SpacemiT K1 Linlon-V5 VPU & `/dev/tcm` |
 | [`tools/build_yamnet_ort.py`](tools/build_yamnet_ort.py) | Pure-Python converter extracting `yamnet_qdq_int8.onnx` & `yamnet_mel.npz` from Frigate's TFLite YAMNet |
 | [`tools/test_coral_pci.py`](tools/test_coral_pci.py) | Latency smoke test for Google Coral M.2 PCIe (`/dev/apex_0`) on `riscv64` |
 | [`drivers/6.6.63-ky/`](drivers/6.6.63-ky/) | Pre-compiled Coral M.2 `gasket.ko` & `apex.ko` (`vermagic: 6.6.63-ky SMP preempt mod_unload riscv`), `install-coral-m2.sh`, `apex.conf`, `65-apex.rules`, and `SHA256SUMS` |
-| [`docker/frigate/`](docker/frigate/) | `Dockerfile.riscv64`, `requirements-riscv64.txt`, and `ffmpeg-stcodec-wrapper.sh` (`pipe:3` fix) |
+| [`docker/frigate/`](docker/frigate/) | Reproducible `build.sh` wrapper, `Dockerfile.riscv64`, `requirements-riscv64.txt`, and `ffmpeg-stcodec-wrapper.sh` (`pipe:3` fix) |
 | [`docker/frigate/patches/`](docker/frigate/patches/) | Production Frigate patches: `ffmpeg_presets.py` (VPU `,copy` SIGSEGV fix + `-scale 2`), `audio.py` (YAMNet ORT RVV INT8), `face_embedding.py` (FaceNet on SpaceMIT/TCM), `edgetpu_tfl.py` (YOLOv9 `yolo-generic` + grouped NMS for Coral), `services.py` (`ffprobe` w/ custom OpenCV 4.10.0), `face.py` (32-px pad for OpenCV 4.6.0) |
 | [`bin-riscv64/`](bin-riscv64/) | Pre-compiled `riscv64` libraries & binaries: `cv2.cpython-312-riscv64-linux-gnu.so` (static OpenCV `4.10.0` + `opencv_contrib`), `libedgetpu.so.1.0` (direct & throttled), `libusb-1.0.so.0.3.0` (`--disable-udev`), `vec0.so` (`sqlite-vec`), `tflite_runtime 2.19.1` (`cp312` wheel), `go2rtc`, `tempio` |
-| [`models/`](models/) | `yolov8n_320.q.onnx` (320×320 INT8 for 2 TOPS), `yolov9-s-relu6-best_320_int8_edgetpu.tflite`, `yamnet_qdq_int8.onnx` + `yamnet_mel.npz` (accelerated audio), `labels-coco17.txt` |
+| [`models/`](models/) | `yolov8n_320.q.onnx` (320×320 INT8 for 2 TOPS), `yolov9-s-relu6-best_320_int8_edgetpu.tflite`, `yamnet_qdq_int8.onnx` + `yamnet_mel.npz` (accelerated audio), `labels-coco17.txt` (+ `facenet.onnx` in GitHub Release `v1.0-riscv64-models`) |
 | [`configs/`](configs/) | `99-vpu-cma.conf`, `spacemit-ort.conf`, `run-coral-ort.example.sh`, and sanitized Frigate configs (`frigate-coral-vpu.example.yml`, `frigate-2tops-ort.example.yml`) |
 
 ### Pre-Built `riscv64` Docker Images (GHCR)
