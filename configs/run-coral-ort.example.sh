@@ -39,6 +39,7 @@ docker run -d \
   -v "${FRIGATE_DIR}/patches/ffmpeg_presets.py:/opt/frigate/frigate/ffmpeg_presets.py:ro" \
   -v "${FRIGATE_DIR}/patches/audio.py:/opt/frigate/frigate/events/audio.py:ro" \
   -v "${FRIGATE_DIR}/patches/face_embedding.py:/opt/frigate/frigate/embeddings/onnx/face_embedding.py:ro" \
+  -v "${FRIGATE_DIR}/patches/edgetpu_tfl.py:/opt/frigate/frigate/detectors/plugins/edgetpu_tfl.py:ro" \
   -v "${FRIGATE_DIR}/lib/libedgetpu.so.1.0:/usr/lib/riscv64-linux-gnu/libedgetpu.so.1.0:ro" \
   -v "${FRIGATE_DIR}/lib/libedgetpu.so.1.0:/usr/local/lib/libedgetpu.so.1.0:ro" \
   --mount type=tmpfs,destination=/tmp/cache,tmpfs-size=134217728 \

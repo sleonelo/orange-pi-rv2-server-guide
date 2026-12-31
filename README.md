@@ -230,8 +230,8 @@ There are two ways to solve this:
 
 1. **Quick Patch (if keeping stock OpenCV `4.6.0`):**
    Mount [`docker/frigate/patches/face.py`](docker/frigate/patches/face.py) at `/opt/frigate/frigate/data_processing/real_time/face.py`. It pads the cropped input's bottom and right borders to a multiple of 32 via `cv2.copyMakeBorder` before calling `self.face_detector.setInputSize(...)`.
-2. **Proper Solution (Recommended — Custom Static OpenCV `4.10.0` + `opencv_contrib` `4.10.0`):**
-   Cross-compile OpenCV `4.10.0` + `opencv_contrib-4.10.0` on an `x86_64` Ubuntu 24.04 / WSL2 host using `riscv64-linux-gnu-g++` (`13.3.0`) with static linkage (`-DBUILD_SHARED_LIBS=OFF -DWITH_FFMPEG=OFF`), producing a single self-contained Python extension `cv2.cpython-312-riscv64-linux-gnu.so` (`~19.1 MB`) that mounts cleanly over the container's `cv2` without disturbing system libraries:
+2. **Proper Solution (Recommended — Pre-Built Custom Static OpenCV `4.10.0` + `opencv_contrib` `4.10.0`):**
+   We cross-compiled OpenCV `4.10.0` + `opencv_contrib-4.10.0` on an `x86_64` Ubuntu 24.04 / WSL2 host using `riscv64-linux-gnu-g++` (`13.3.0`) with static linkage (`-DBUILD_SHARED_LIBS=OFF -DWITH_FFMPEG=OFF`), producing a single self-contained Python 3.12 extension ([`bin-riscv64/cv2.cpython-312-riscv64-linux-gnu.so`](bin-riscv64/cv2.cpython-312-riscv64-linux-gnu.so), `18.25 MiB`, included in this repo) that mounts cleanly over the container's `cv2` without disturbing system libraries:
    ```text
    -v /opt/frigate/patches/cv2.cpython-312-riscv64-linux-gnu.so:/usr/local/lib/python3.12/dist-packages/cv2.cpython-312-riscv64-linux-gnu.so:ro
    ```
@@ -333,7 +333,12 @@ Because the stock image omits `/lib/modules/6.6.63-ky/build`, cross-compile the 
    riscv64-linux-gnu-strip --strip-debug /path/to/gasket-driver/src/{gasket,apex}.ko
    ```
    Verify with `modinfo` that `vermagic` equals `6.6.63-ky SMP preempt mod_unload riscv`.
-5. **Install on the Orange Pi RV2:**
+5. **Install on the Orange Pi RV2 (or use our pre-compiled modules in [`drivers/6.6.63-ky/`](drivers/6.6.63-ky/)):**
+   ```bash
+   cd drivers/6.6.63-ky
+   sudo ./install-coral-m2.sh
+   ```
+   Or install manually:
    ```bash
    sudo mkdir -p /lib/modules/6.6.63-ky/extra
    sudo cp gasket.ko apex.ko /lib/modules/6.6.63-ky/extra/
@@ -342,7 +347,7 @@ Because the stock image omits `/lib/modules/6.6.63-ky/build`, cross-compile the 
    sudo depmod -a
    sudo modprobe gasket && sudo modprobe apex
    ```
-   Once the Coral M.2 is installed, pass `--device=/dev/apex_0:/dev/apex_0` to Frigate and configure `type: edgetpu`, `device: pci`.
+   Once the Coral M.2 is installed, verify PCIe inference with [`tools/test_coral_pci.py`](tools/test_coral_pci.py), pass `--device=/dev/apex_0:/dev/apex_0` to Frigate, mount [`docker/frigate/patches/edgetpu_tfl.py`](docker/frigate/patches/edgetpu_tfl.py) (adds `yolo-generic` + grouped NMS support for YOLOv9-s), and configure `type: edgetpu`, `device: pci`.
 
 ---
 
@@ -374,12 +379,13 @@ Orange Pi RV2 - VPU Monitor (Linlon-V5 / mvx 0x56635002) | Temp: 57.0°C / 55.0�
 | :--- | :--- |
 | [`tools/vputop.py`](tools/vputop.py) | `htop`-style live monitor for SpacemiT K1 Linlon-V5 VPU & `/dev/tcm` |
 | [`tools/build_yamnet_ort.py`](tools/build_yamnet_ort.py) | Pure-Python converter extracting `yamnet_qdq_int8.onnx` & `yamnet_mel.npz` from Frigate's TFLite YAMNet |
-| [`drivers/6.6.63-ky/`](drivers/6.6.63-ky/) | Pre-compiled `gasket.ko` & `apex.ko` (`vermagic: 6.6.63-ky SMP preempt mod_unload riscv`) |
+| [`tools/test_coral_pci.py`](tools/test_coral_pci.py) | Latency smoke test for Google Coral M.2 PCIe (`/dev/apex_0`) on `riscv64` |
+| [`drivers/6.6.63-ky/`](drivers/6.6.63-ky/) | Pre-compiled Coral M.2 `gasket.ko` & `apex.ko` (`vermagic: 6.6.63-ky SMP preempt mod_unload riscv`), `install-coral-m2.sh`, `apex.conf`, `65-apex.rules`, and `SHA256SUMS` |
 | [`docker/frigate/`](docker/frigate/) | `Dockerfile.riscv64`, `requirements-riscv64.txt`, and `ffmpeg-stcodec-wrapper.sh` (`pipe:3` fix) |
-| [`docker/frigate/patches/`](docker/frigate/patches/) | Production Frigate patches: `ffmpeg_presets.py` (VPU `,copy` SIGSEGV fix + `-scale 2`), `audio.py` (YAMNet ORT RVV INT8), `face_embedding.py` (FaceNet on SpaceMIT/TCM), `services.py` (`ffprobe` w/ custom OpenCV 4.10.0), `face.py` (32-px pad for OpenCV 4.6.0) |
-| [`bin-riscv64/`](bin-riscv64/) | `tflite_runtime 2.19.1` (`cp312` wheel), `libedgetpu.so.1.0` (throttled/direct), `go2rtc`, `tempio` |
+| [`docker/frigate/patches/`](docker/frigate/patches/) | Production Frigate patches: `ffmpeg_presets.py` (VPU `,copy` SIGSEGV fix + `-scale 2`), `audio.py` (YAMNet ORT RVV INT8), `face_embedding.py` (FaceNet on SpaceMIT/TCM), `edgetpu_tfl.py` (YOLOv9 `yolo-generic` + grouped NMS for Coral), `services.py` (`ffprobe` w/ custom OpenCV 4.10.0), `face.py` (32-px pad for OpenCV 4.6.0) |
+| [`bin-riscv64/`](bin-riscv64/) | Pre-compiled `riscv64` libraries & binaries: `cv2.cpython-312-riscv64-linux-gnu.so` (static OpenCV `4.10.0` + `opencv_contrib`), `libedgetpu.so.1.0` (direct & throttled), `libusb-1.0.so.0.3.0` (`--disable-udev`), `vec0.so` (`sqlite-vec`), `tflite_runtime 2.19.1` (`cp312` wheel), `go2rtc`, `tempio` |
 | [`models/`](models/) | `yolov8n_320.q.onnx` (320×320 INT8 for 2 TOPS), `yolov9-s-relu6-best_320_int8_edgetpu.tflite`, `yamnet_qdq_int8.onnx` + `yamnet_mel.npz` (accelerated audio), `labels-coco17.txt` |
-| [`configs/`](configs/) | `99-vpu-cma.conf`, `run-coral-ort.example.sh`, and sanitized Frigate configs (`frigate-coral-vpu.example.yml`, `frigate-2tops-vpu.example.yml`) |
+| [`configs/`](configs/) | `99-vpu-cma.conf`, `spacemit-ort.conf`, `run-coral-ort.example.sh`, and sanitized Frigate configs (`frigate-coral-vpu.example.yml`, `frigate-2tops-ort.example.yml`) |
 
 ### Pre-Built `riscv64` Docker Images (GHCR)
 
