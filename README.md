@@ -15,9 +15,12 @@ A complete, field-tested engineering guide to running a full smart-home, network
 5. [Home Assistant & MQTT on `riscv64`](#5-home-assistant--mqtt-on-riscv64)
 6. [Compiling Frigate `0.18.4` for `riscv64`](#6-compiling-frigate-0184-for-riscv64)
 7. [Enabling Hardware Video Decode (Linlon-V5 VPU / `h264_stcodec`)](#7-enabling-hardware-video-decode-linlon-v5-vpu--h264_stcodec)
-8. [Enabling the Integrated 2 TOPS AI (`SpaceMITExecutionProvider`) & Benchmarks](#8-enabling-the-integrated-2-tops-ai-spacemitexecutionprovider--benchmarks)
-9. [Compiling Google Coral M.2 Kernel Drivers (`gasket.ko` + `apex.ko`)](#9-compiling-google-coral-m2-kernel-drivers-gasketko--apexko)
-10. [Monitoring the VPU & 2 TOPS Hardware (`vputop`)](#10-monitoring-the-vpu--2-tops-hardware-vputop)
+8. [Enabling the Integrated 2 TOPS AI (`SpaceMITExecutionProvider`), `/dev/tcm` & Benchmarks](#8-enabling-the-integrated-2-tops-ai-spacemitexecutionprovider-devtcm--benchmarks)
+9. [Face Recognition on 2 TOPS AI & Custom OpenCV `4.10.0` (`riscv64`)](#9-face-recognition-on-2-tops-ai--custom-opencv-4100-riscv64)
+10. [Accelerated Audio Detection (YAMNet INT8 ONNX on RVV 1.0)](#10-accelerated-audio-detection-yamnet-int8-onnx-on-rvv-10)
+11. [Compiling Google Coral M.2 Kernel Drivers (`gasket.ko` + `apex.ko`)](#11-compiling-google-coral-m2-kernel-drivers-gasketko--apexko)
+12. [Monitoring the VPU & 2 TOPS Hardware (`vputop`)](#12-monitoring-the-vpu--2-tops-hardware-vputop)
+13. [Repository Assets & Pre-Built Docker Images](#13-repository-assets--pre-built-docker-images)
 
 ---
 
@@ -26,8 +29,8 @@ A complete, field-tested engineering guide to running a full smart-home, network
 | Component | Specification |
 | :--- | :--- |
 | **Board** | Orange Pi RV2 |
-| **SoC / ISA** | SpacemiT K1 / Ky X1 — 8× RISC-V cores (`riscv64`), RV64GC + Vector |
-| **Integrated AI** | 2 TOPS INT8 compute via `/dev/tcm` (CPU-coupled vector/TCM unit) |
+| **SoC / ISA** | SpacemiT K1 / Ky X1 — 8× RISC-V cores (`riscv64`), RV64GC + Vector (RVV 1.0) |
+| **Integrated AI** | 2 TOPS INT8 compute via `/dev/tcm` (Cluster 0 cores `0–3` coupled vector/TCM unit) |
 | **Hardware VPU** | Linlon-V5 (`mvx` / `c0500000.linlon-v5`, 2 cores, 4 LSID HW slots, `819.2 MHz`) |
 | **RAM / Swap** | `3810 MiB` LPDDR4X + `2047 MiB` swap on NVMe |
 | **Kernel** | `6.6.63-ky` (`SMP preempt mod_unload riscv`, **`PAGE_SIZE=4096`**) |
@@ -45,7 +48,7 @@ All of the following services run concurrently on the single Orange Pi RV2:
 | Service | Deployment | Purpose | Ports | Observed Footprint |
 | :--- | :--- | :--- | :--- | :--- |
 | **Home Assistant** | Docker (`ghcr.io/sleonelo/homeassistant-riscv64:2026.12.3`) | Smart home automation core | `8123` (via HAProxy) | `~649 MiB` RAM, `~24%` of 1 core |
-| **Frigate NVR + go2rtc** | Docker (`frigate-riscv64:0.18.4-lite-vpu-ort`) | RTSP restreaming, motion & AI detection | `5050`, `1985`, `8554`, `8555` | `~1.31 GiB` RAM (with 5 cameras + ORT) |
+| **Frigate NVR + go2rtc** | Docker (`frigate-riscv64:0.18.4-lite-vpu-ort`) | RTSP restreaming, VPU decode, Coral + 2 TOPS + RVV AI, recordings | `5050`, `1985`, `8554`, `8555` | `~1.31 GiB` RAM (5 cams + recordings + Face + Audio) |
 | **Mosquitto** | Docker (`mosquitto-riscv64:2`) | MQTT broker (`frigate` ↔ Home Assistant) | `1883` | `~2.4 MiB` RAM |
 | **Portainer CE** | Docker (`portainer-ce-riscv64:2.45.6`) | Container management UI | `9000`, `9443` | `~37 MiB` RAM |
 | **Pi-hole (`pihole-FTL`)** | Native systemd | Network DNS ad-blocking & local split-DNS | `53`, Apache `/admin` | Minimal |
@@ -66,6 +69,9 @@ All of the following services run concurrently on the single Orange Pi RV2:
    vm.min_free_kbytes = 49152
    ```
    Apply with `sudo sysctl --system`. This reserves a `48 MiB` free-memory floor so the kernel reclaims page cache before VPU CMA allocations fail.
+3. **Recording Tmpfs & Docker Log Limits:**
+   - Mount `/tmp/cache` with at least **`128 MiB`** (`tmpfs-size=134217728`) when recording 5+ streams concurrently (`64 MiB` reaches `~95%` utilization under bursty motion; `128 MiB` stays at `11%–41%`).
+   - Enable Docker log rotation (`--log-opt max-size=20m --log-opt max-file=3`) to prevent container JSON logs from filling root storage.
 
 ---
 
@@ -125,51 +131,172 @@ Inside the Frigate container (`frigate-riscv64:0.18.4-lite-vpu`), install Spacem
   > **Critical:** Do **not** use `mpp_0.1.12` (triggers `SIGILL` / Illegal Instruction on Ky X1) or plain `mpp_0.1.6` (stalls on certain sub-streams). **`mpp_0.1.6~bpo2+1`** is the stable release.
 - **SpacemiT `ffmpeg 6.1.1-3ubuntu5bb8`** providing the `h264_stcodec` decoder.
 
-### The `pipe:3` Wrapper Fix (Fixing Corrupted / Shifted Debug Video)
+### Issue 1 — Corrupted / Shifted Debug Video (`pipe:3` Wrapper Fix)
 `libspacemit_mpp.so` prints `[MPP-DEBUG]` and `[MPP-ERROR]` messages directly to **`stdout` (FD 1)**. Because Frigate reads decoded `rawvideo` frames from FFmpeg's `stdout`, those debug strings inject extra bytes into the YUV stream (e.g., `999,005` bytes instead of `995,328` bytes for 2 frames of `768x432`), shifting and tearing the image.
 
-**Solution:** Wrap `/usr/lib/ffmpeg/8.0/bin/ffmpeg` in a lightweight shell script that duplicates FD 1 to FD 3 (`exec 3>&1 1>/dev/null`), rewrites the final `pipe:` output target to `pipe:3` when `-c:v h264_stcodec` is used, and drops `[MPP-DEBUG]` noise cleanly.
+**Solution:** Wrap `/usr/lib/ffmpeg/8.0/bin/ffmpeg` in [`docker/frigate/ffmpeg-stcodec-wrapper.sh`](docker/frigate/ffmpeg-stcodec-wrapper.sh), which duplicates FD 1 to FD 3 (`exec 3>&1 1>/dev/null`), rewrites the final `pipe:` output target to `pipe:3` when `-c:v h264_stcodec` is used, and discards `[MPP-DEBUG]` noise cleanly.
 
-### Additional FFmpeg & Container Settings
-- **Container Devices:**
-  ```text
-  --device /dev/video0:/dev/video0
-  --device /dev/dma_heap/linux,cma:/dev/dma_heap/linux,cma
-  --device /dev/dma_heap/system:/dev/dma_heap/system
-  ```
-- **Fast Scaling:** Patch Frigate's `ffmpeg_presets.py` to include `flags=fast_bilinear` when scaling decoded frames, lowering CPU overhead.
-- **Observed CPU Usage (5 cameras decoding on VPU):**
-  - `1280x720` stream (`entrada_sub`): `~10.4%–19.1%` CPU
-  - `768x432` streams (`patio_sub`, `entrada_sub1`, `monitor_sub`, `comedor_sub`): `~4.2%–8.7%` CPU each
+### Issue 2 — `libswscale` `SIGSEGV` at 4 KB Page Boundaries (The `,copy` Filter Fix)
+When `h264_stcodec` is paired with Frigate's default scaling pipeline (`-vf fps=...,scale=W:H:flags=fast_bilinear`), FFmpeg crashes immediately after `[h264_stcodec] Resolution changed.` with `unhandled signal 11` (`cause: 0xd`, load page fault) on common camera resolutions.
+
+**Root Cause:**
+`h264_stcodec` outputs frames in page-aligned DMA buffers. Whenever the luma plane size `W × H` is an **exact multiple of `4096` bytes** (`PAGE_SIZE`), the mapped buffer ends right on a page boundary with **zero trailing slack**:
+- `1280 × 720 = 921,600 B = 225 × 4096 B` (exact multiple → crashes on row `y = 719`, `s1 = 0x2cf`)
+- `768 × 432 = 331,776 B = 81 × 4096 B` (exact multiple → crashes on row `y = 431`, `s1 = 0x1af`)
+
+When `libswscale` (`fast_bilinear`) reads the final scanline, a vector/interpolation overread crosses into the next unmapped page (`badaddr = ...000`), triggering `SIGSEGV`.
+
+**Solution ([`docker/frigate/patches/ffmpeg_presets.py`](docker/frigate/patches/ffmpeg_presets.py)):**
+Insert FFmpeg's `copy` filter immediately before `scale` to copy the decoded frame out of the page-aligned DMA buffer into a standard FFmpeg-allocated frame buffer, and expose two dedicated SpacemiT presets:
+
+```python
+PRESETS_HW_ACCEL_DECODE = {
+    "preset-spacemit-h264": "-c:v h264_stcodec",
+    "preset-spacemit-h264-scale2": "-c:v h264_stcodec -scale 2",
+    ...
+}
+
+PRESETS_HW_ACCEL_SCALE = {
+    "preset-spacemit-h264": "-r {0} -vf fps={0},copy,scale={1}:{2}:flags=fast_bilinear",
+    "preset-spacemit-h264-scale2": "-r {0} -vf fps={0},copy,scale={1}:{2}:flags=fast_bilinear",
+    ...
+}
+```
+
+- **`preset-spacemit-h264`**: General hardware VPU decode with zero segfaults across all resolutions (`1280×720`, `768×432`, `640×360`, etc.).
+- **`preset-spacemit-h264-scale2`**: Uses `h264_stcodec`'s hardware downscaler (`-scale 2`), decoding + halving high-res main streams inside the VPU (e.g., `3200×1800 → 1600×900` in **`38.7%` CPU** vs. `~95%` software-scaled).
+- **Audio Recording Copy:** Set `ffmpeg.output_args.record: preset-record-generic-audio-copy` to eliminate redundant AAC→AAC CPU re-encoding on recording cameras (cut recording `ffmpeg` CPU from `~35%` to `14%–15%`).
+
+### Verified VPU vs. CPU Benchmarks (Live 5-Camera Frigate NVR)
+
+| Stream Profile | Software CPU Decode | VPU (`preset-spacemit-h264`) | CPU Reduction |
+| :--- | :--- | :--- | :--- |
+| `1280×720 @ 4 fps` (live w/ record) | `56.1%` (1 core) | **`21.0%`** (`13.5%` isolated) | **−63%** |
+| `768×432 @ 3–4 fps` (per camera) | `17.0%–20.0%` | **`11.8%–12.9%`** (`8.3%` isolated) | **−35% to −40%** |
+| `640×360 @ 2 fps` | `14.3%` | **`9.5%`** | **−34%** |
+| **All 5 camera decoders combined** | `~130%+` | **`~67%` (< 1 core)** | **~2× lower decode CPU** |
+| **Total `frigate` container CPU** | `714.2%` | **`570.7%`** | **−143.5% CPU freed** |
+
+**Required Container Devices:**
+```text
+--device /dev/video0:/dev/video0
+--device /dev/dma_heap/linux,cma:/dev/dma_heap/linux,cma
+--device /dev/dma_heap/system:/dev/dma_heap/system
+```
 
 ---
 
-## 8. Enabling the Integrated 2 TOPS AI (`SpaceMITExecutionProvider`) & Benchmarks
+## 8. Enabling the Integrated 2 TOPS AI (`SpaceMITExecutionProvider`), `/dev/tcm` & Benchmarks
 
 The SpacemiT K1 integrates **2 TOPS** of INT8 compute accessible via `/dev/tcm` and ONNX Runtime's `SpaceMITExecutionProvider`.
 
 ### Integration Steps (`frigate-riscv64:0.18.4-lite-vpu-ort`)
 1. **Packages inside the container:**
    - `spacemit-tcm_3.0.0-bpo1+2_riscv64.deb` (provides `libspine_tcm.so.3`)
-   - `python3-spacemit-ort_2.0.3-bpo1_riscv64.deb` (provides `onnxruntime` + `spacemit_ort` `libspacemit_ep.so.2.0.3`)
-   > **Avoid library conflicts:** Do **not** overwrite `numpy 1.26.4` with `numpy 2.x` (breaks `python3-opencv`), and do **not** install `spacemit-onnxruntime`'s separate `/usr/lib/libonnxruntime.so.1.24.2+spacemit.a1` alongside `python3-spacemit-ort`'s bundled `capi/libonnxruntime.so.1.24.0+spacemit.a3`—mixing them causes segfaults. Register the bundled `capi/` directory via `/etc/ld.so.conf.d/spacemit-ort.conf` and run `ldconfig`.
-2. **Container Device:** Pass `--device=/dev/tcm:/dev/tcm` (note: `/dev/tcm` is exclusive to one process/container at a time).
-3. **Model Quantization & Thread Tuning:**
-   - A `640x640` FP32/INT8 model is ~3–4× too slow for real-time NVR usage on 2 TOPS.
+   - `python3-spacemit-ort_2.0.3-bpo1_riscv64.deb` (provides `onnxruntime 1.24.0+spacemit.a3` + `spacemit_ort` `libspacemit_ep.so.2.0.3`)
+   > **Avoid library conflicts:**
+   > - Do **not** upgrade `numpy 1.26.4` to `numpy 2.x` (breaks `python3-opencv`).
+   > - Do **not** install `spacemit-onnxruntime`'s separate `/usr/lib/libonnxruntime.so.1.24.2+spacemit.a1` alongside `python3-spacemit-ort`'s bundled `capi/libonnxruntime.so.1.24.0+spacemit.a3`—mixing them causes segfaults. Register the bundled `capi/` directory via `/etc/ld.so.conf.d/spacemit-ort.conf` and run `ldconfig`.
+2. **Container Device:** Pass `--device=/dev/tcm:/dev/tcm`.
+3. **Model Quantization & Thread Tuning (when used as primary object detector):**
    - Quantize **YOLOv8n** to **`320x320` INT8** (`yolov8n_320.q.onnx`, `3.3 MiB`) using SpacemiT's **`xslim 2.1.4`** toolkit.
    - Set `intra_op_num_threads = 2` in Frigate's `detection_runners.py` to prevent thread thrashing across the 8 CPU cores.
 
-### Recorded Inference Benchmarks (Live inside Frigate `0.18.4-riscv64`)
+### Critical Hardware Constraint: `/dev/tcm` v1 Single-Process Exclusivity
+When running multiple Frigate AI workers (e.g., object detection + face recognition + audio detection), hardware inspection via `SPINE_TCM_RUNTIME_LOG=1` and `/proc/*/fd` reveals two key constraints of SpacemiT K1's `/dev/tcm` v1 driver:
+1. **Only Cluster 0 (cores `0–3`) has TCM hardware** (`4 × 128 KiB` blocks); attempting to pin `SpaceMITExecutionProvider` to Cluster 1 cores (`4–7`) fails with `Invalid intra_thread_affinity id`.
+2. **`/dev/tcm` is exclusive to a single process at a time:** if `frigate.embeddings_manager` holds `/dev/tcm` open for FaceNet, a second process (such as `frigate.audio_manager`) invoking `SpaceMITExecutionProvider` fails with `tcm buffer alloc failed for core id 0` and falls back to `CPUExecutionProvider`.
 
-| Detector | Model | Input Size | Inference Latency | Detector Process CPU | Notes |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **`spacemit_ort` (2 TOPS)** | `yolov8n_320.q.onnx` (INT8) | `320x320` | **`49.59 ms` – `63.52 ms`** | `~42% – 75%` (of 1 core) | Smooth real-time detection at `2–5 fps` |
+### Optimal Multi-Accelerator Split on Orange Pi RV2
 
-*(For multi-camera main-stream detection or lower CPU usage, offloading detection to a Google Coral M.2 frees the 2 TOPS unit for on-demand tasks such as Home Assistant Assist / wake-word or event-triggered secondary classification.)*
+| Frigate Workload | Assigned Accelerator | Runtime / Provider | Measured Latency |
+| :--- | :--- | :--- | :--- |
+| **Object Detection (YOLOv9-s `320×320`)** | **Google Coral M.2** (`/dev/apex_0`) | `tflite_runtime` + `libedgetpu` | **`11–15 ms`** |
+| **Object Detection (fallback w/o Coral)** | **SpacemiT 2 TOPS** (`/dev/tcm`) | `SpaceMITExecutionProvider` (`yolov8n_320.q.onnx`) | **`49.6–63.5 ms`** |
+| **Video Decoding (5× H.264 cameras)** | **Linlon-V5 VPU** (`/dev/video0`) | `h264_stcodec` (`preset-spacemit-h264`) | **`~67%` total CPU** |
+| **Face Recognition (`facenet.onnx`)** | **SpacemiT 2 TOPS** (`/dev/tcm`) | `SpaceMITExecutionProvider` | **`277–329 ms` / face** |
+| **Audio Detection (`yamnet_qdq_int8.onnx`)** | **RISC-V RVV 1.0 CPU** (1 thread) | `onnxruntime 1.24.0+spacemit.a3` (`CPUExecutionProvider`) | **`107–124 ms` / chunk** |
 
 ---
 
-## 9. Compiling Google Coral M.2 Kernel Drivers (`gasket.ko` + `apex.ko`)
+## 9. Face Recognition on 2 TOPS AI & Custom OpenCV `4.10.0` (`riscv64`)
+
+Enabling Frigate's built-in **Face Recognition** (`face_recognition: enabled: true, model_size: small`) on `riscv64` hits two distinct library roadblocks:
+
+### Roadblock 1 — Stock Ubuntu 24.04 `python3-opencv 4.6.0` Breaks YuNet Face Detection
+Frigate uses OpenCV's `FaceDetectorYN` (YuNet) to locate faces inside person bounding boxes. Ubuntu 24.04 ships `python3-opencv 4.6.0`, which suffers from an **`EltwiseInt8` shape mismatch error** whenever a cropped person bounding box has height or width that is not a multiple of 32, and lacks newer `opencv_contrib` YuNet fixes.
+
+There are two ways to solve this:
+
+1. **Quick Patch (if keeping stock OpenCV `4.6.0`):**
+   Mount [`docker/frigate/patches/face.py`](docker/frigate/patches/face.py) at `/opt/frigate/frigate/data_processing/real_time/face.py`. It pads the cropped input's bottom and right borders to a multiple of 32 via `cv2.copyMakeBorder` before calling `self.face_detector.setInputSize(...)`.
+2. **Proper Solution (Recommended — Custom Static OpenCV `4.10.0` + `opencv_contrib` `4.10.0`):**
+   Cross-compile OpenCV `4.10.0` + `opencv_contrib-4.10.0` on an `x86_64` Ubuntu 24.04 / WSL2 host using `riscv64-linux-gnu-g++` (`13.3.0`) with static linkage (`-DBUILD_SHARED_LIBS=OFF -DWITH_FFMPEG=OFF`), producing a single self-contained Python extension `cv2.cpython-312-riscv64-linux-gnu.so` (`~19.1 MB`) that mounts cleanly over the container's `cv2` without disturbing system libraries:
+   ```text
+   -v /opt/frigate/patches/cv2.cpython-312-riscv64-linux-gnu.so:/usr/local/lib/python3.12/dist-packages/cv2.cpython-312-riscv64-linux-gnu.so:ro
+   ```
+   Because this lean static build sets `WITH_FFMPEG=OFF`, also mount [`docker/frigate/patches/services.py`](docker/frigate/patches/services.py) at `/opt/frigate/frigate/util/services.py` (a 1-line patch forcing Frigate's stream prober to always use `ffprobe` instead of `cv2.VideoCapture`).
+
+### Roadblock 2 — Offloading FaceNet Embeddings from Scalar TFLite to SpacemiT 2 TOPS
+By default, Frigate's `model_size: small` runs `facenet.tflite` on CPU via `tflite_runtime`, which lacks RVV INT8 acceleration on `riscv64`.
+
+**Solution ([`docker/frigate/patches/face_embedding.py`](docker/frigate/patches/face_embedding.py)):**
+Mount `face_embedding.py` at `/opt/frigate/frigate/embeddings/onnx/face_embedding.py` and place `facenet.onnx` in `/config/model_cache/facedet/facenet.onnx`. The patch switches `FaceNetEmbedding` from `tflite_runtime` to Frigate's ONNX runner:
+
+```python
+self.runner = get_optimized_runner(
+    os.path.join(MODEL_CACHE_DIR, "facedet/facenet.onnx"),
+    device="GPU",
+    model_type=EnrichmentModelTypeEnum.arcface.value,
+)
+```
+
+Inside `frigate-riscv64:0.18.4-lite-vpu-ort`, `device="GPU"` dispatches to **`SpaceMITExecutionProvider` on `/dev/tcm`**, computing FaceNet embeddings in **`~277–329 ms` per detected face** while leaving the Google Coral M.2 dedicated to real-time object detection.
+
+---
+
+## 10. Accelerated Audio Detection (YAMNet INT8 ONNX on RVV 1.0)
+
+### The Bottleneck in Stock Frigate on `riscv64`
+Frigate's `AudioTfl` class (`frigate/events/audio.py`) classifies `0.975 s` (`15,600` samples @ `16 kHz`) audio chunks across 521 AudioSet classes using `/cpu_audio_model.tflite` (quantized INT8 YAMNet / MobileNetV1) via `tflite_runtime`.
+
+On `riscv64`, `tflite_runtime` has **no RISC-V Vector (RVV) or IME INT8 kernels** and falls back to scalar reference loops:
+- **1 thread:** **`2,153.5 ms`** per `0.975 s` chunk (more than 2× slower than real time)
+- **2 threads:** **`1,021.5–1,477.6 ms`** per `0.975 s` chunk (still slower than real time!)
+- **Live effect:** With audio enabled on multiple cameras (`min_volume: 500`), `frigate.audio_manager` pegs **`79.6%–89.8%` CPU** continuously and lags behind incoming audio.
+
+### Why ONNX Runtime RVV 1.0 Beats Both TFLite and Contended TCM
+1. We converted `/cpu_audio_model.tflite` into an exact **QDQ INT8 ONNX** model (`yamnet_qdq_int8.onnx`). It compiles cleanly into a `SpaceMITExecutionProvider_SpineSubgraph` on `/dev/tcm`.
+2. However, because `frigate.embeddings_manager` already holds `/dev/tcm` exclusively for FaceNet (Section 8), running YAMNet in `frigate.audio_manager` on `SpaceMITExecutionProvider` hits `tcm buffer alloc failed` and falls back to CPU.
+3. Crucially, SpacemiT's `onnxruntime 1.24.0+spacemit.a3` **`CPUExecutionProvider` is compiled with native RISC-V Vector (RVV 1.0) INT8 kernels**—achieving **`107–124 ms` per chunk** (10×–14× faster than `tflite_runtime`) with **zero `/dev/tcm` contention**!
+
+### Exact Conversion & Drop-In Frigate Integration
+1. **Reproducible Zero-Dependency Converter ([`tools/build_yamnet_ort.py`](tools/build_yamnet_ort.py)):**
+   Extracts the exact Hann window (`400`), Mel filterbank (`64×257`), log offset (`0.001`), and all 28 quantized INT8 MobileNetV1 layers from `/cpu_audio_model.tflite` into `models/yamnet_mel.npz` (`67 KB`) and `models/yamnet_qdq_int8.onnx` (`3.65 MB`) using a self-contained pure-Python ONNX protobuf serializer (no `onnx` or `tf2onnx` packages needed):
+   ```bash
+   docker exec frigate python3 /media/models/build_yamnet_ort.py \
+     --tflite /cpu_audio_model.tflite \
+     --out-dir /media/models \
+     --verify
+   ```
+   *(Pre-built `models/yamnet_qdq_int8.onnx` and `models/yamnet_mel.npz` are already included in this repository.)*
+2. **Drop-In Frigate Patch ([`docker/frigate/patches/audio.py`](docker/frigate/patches/audio.py)):**
+   Mount `audio.py` at `/opt/frigate/frigate/events/audio.py`. `AudioTfl` computes the log-Mel spectrogram via zero-copy `np.lib.stride_tricks.as_strided` + float32 `scipy.fft.rfft` (`12.5 ms`, max absolute error **`3.58 × 10⁻⁶`** vs. TFLite) and runs `yamnet_qdq_int8.onnx` on `CPUExecutionProvider` (`1` thread), falling back automatically to `/cpu_audio_model.tflite` if the model files are absent.
+
+### Verified Accuracy & Live Benchmarks (Same `min_volume: 500`, 5 VPU Cameras + Coral + FaceNet + USB Recordings)
+
+| Metric | Stock `tflite_runtime` (2 threads) | Patched `onnxruntime` QDQ INT8 RVV (1 thread) | Improvement |
+| :--- | :--- | :--- | :--- |
+| **Log-Mel Spectrogram** | Included in TFLite | **`12.5 ms`** (`max diff 3.58e-6` vs TFLite) | Exact match |
+| **Per-Chunk Inference (`0.975 s`)** | `1,021.5–1,477.6 ms` (`2,153.5 ms` @ 1 thr) | **`124.2 ms`** (`107.3 ms` @ 2 thr) | **10×–14× faster** |
+| **521-Class Numerical Equivalence** | Reference | **Cosine sim `0.99816`**, max diff `0.0156`, identical Top-3 | Exact |
+| **`frigate.audio_manager` CPU** | `79.6%–89.8%` | **`14.4%`** (live `/api/stats`) | **−82% CPU** |
+| **Host Total CPU (`sysstat` 10-min avg)** | `79.0%` (`21.0%` idle) | **`57.8%`** (`42.3%` idle) | **+21.3% host idle** |
+| **Host Load Average / SoC Temp** | `14.8` / `72 °C+` | **`10.2` / `67–68 °C`** | Much cooler & snappier |
+
+---
+
+## 11. Compiling Google Coral M.2 Kernel Drivers (`gasket.ko` + `apex.ko`)
 
 The Orange Pi RV2 provides two M.2 **M-Key** PCIe slots (`0001:00:00.0` used by NVMe, `0002:00:00.0` free) and uses **4 KB memory pages (`PAGE_SIZE=4096`)**, making it naturally compatible with the Coral `apex` driver—unlike boards defaulting to 16 KB pages.
 
@@ -219,7 +346,7 @@ Because the stock image omits `/lib/modules/6.6.63-ky/build`, cross-compile the 
 
 ---
 
-## 10. Monitoring the VPU & 2 TOPS Hardware (`vputop`)
+## 12. Monitoring the VPU & 2 TOPS Hardware (`vputop`)
 
 To inspect VPU clock frequency, hardware LSID slots (`0..3`), IRQ/s, firmware RPC message rates, active `H264->NV12` sessions, CMA pool usage, SoC temperatures, and processes holding `/dev/video0` or `/dev/tcm` in real time, a custom `htop`-style Python/curses tool (`vputop`) was created at `/usr/local/bin/vputop`:
 
@@ -241,16 +368,18 @@ Orange Pi RV2 - VPU Monitor (Linlon-V5 / mvx 0x56635002) | Temp: 57.0°C / 55.0�
 
 ---
 
-## 11. Repository Assets & Pre-Built Docker Images
+## 13. Repository Assets & Pre-Built Docker Images
 
 | Path | Description |
 | :--- | :--- |
 | [`tools/vputop.py`](tools/vputop.py) | `htop`-style live monitor for SpacemiT K1 Linlon-V5 VPU & `/dev/tcm` |
+| [`tools/build_yamnet_ort.py`](tools/build_yamnet_ort.py) | Pure-Python converter extracting `yamnet_qdq_int8.onnx` & `yamnet_mel.npz` from Frigate's TFLite YAMNet |
 | [`drivers/6.6.63-ky/`](drivers/6.6.63-ky/) | Pre-compiled `gasket.ko` & `apex.ko` (`vermagic: 6.6.63-ky SMP preempt mod_unload riscv`) |
 | [`docker/frigate/`](docker/frigate/) | `Dockerfile.riscv64`, `requirements-riscv64.txt`, and `ffmpeg-stcodec-wrapper.sh` (`pipe:3` fix) |
+| [`docker/frigate/patches/`](docker/frigate/patches/) | Production Frigate patches: `ffmpeg_presets.py` (VPU `,copy` SIGSEGV fix + `-scale 2`), `audio.py` (YAMNet ORT RVV INT8), `face_embedding.py` (FaceNet on SpaceMIT/TCM), `services.py` (`ffprobe` w/ custom OpenCV 4.10.0), `face.py` (32-px pad for OpenCV 4.6.0) |
 | [`bin-riscv64/`](bin-riscv64/) | `tflite_runtime 2.19.1` (`cp312` wheel), `libedgetpu.so.1.0` (throttled/direct), `go2rtc`, `tempio` |
-| [`models/`](models/) | `yolov8n_320.q.onnx` (320×320 INT8 for 2 TOPS), `yolov9-s-relu6-best_320_int8_edgetpu.tflite`, `labels-coco17.txt` |
-| [`configs/`](configs/) | `99-vpu-cma.conf` sysctl and sanitized example Frigate configs for Coral + VPU and 2 TOPS ORT + VPU |
+| [`models/`](models/) | `yolov8n_320.q.onnx` (320×320 INT8 for 2 TOPS), `yolov9-s-relu6-best_320_int8_edgetpu.tflite`, `yamnet_qdq_int8.onnx` + `yamnet_mel.npz` (accelerated audio), `labels-coco17.txt` |
+| [`configs/`](configs/) | `99-vpu-cma.conf`, `run-coral-ort.example.sh`, and sanitized Frigate configs (`frigate-coral-vpu.example.yml`, `frigate-2tops-vpu.example.yml`) |
 
 ### Pre-Built `riscv64` Docker Images (GHCR)
 
@@ -264,4 +393,3 @@ docker pull ghcr.io/sleonelo/frigate-riscv64:0.18.4-lite-vpu
 # Frigate 0.18.4-lite + Linlon-V5 VPU + SpacemiT 2 TOPS AI (SpaceMITExecutionProvider)
 docker pull ghcr.io/sleonelo/frigate-riscv64:0.18.4-lite-vpu-ort
 ```
-

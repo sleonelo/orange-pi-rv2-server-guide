@@ -9,7 +9,7 @@ mqtt:
 detectors:
   coral:
     type: edgetpu
-    device: usb # Change to "pci" for Coral M.2 (/dev/apex_0)
+    device: pci # Use "pci" for Coral M.2 (/dev/apex_0) or "usb" for Coral USB
 
 model:
   model_type: yolo-generic
@@ -20,12 +20,40 @@ model:
 
 ffmpeg:
   input_args: preset-rtsp-restream
-  hwaccel_args:
-    - -c:v
-    - h264_stcodec
+  # Requires docker/frigate/patches/ffmpeg_presets.py:
+  # adds ",copy" before libswscale to prevent 4 KB page-boundary SIGSEGV on h264_stcodec.
+  hwaccel_args: preset-spacemit-h264
+  output_args:
+    # Avoid redundant AAC->AAC CPU re-encoding during recording
+    record: preset-record-generic-audio-copy
+
+# Face recognition accelerated on SpacemiT 2 TOPS AI (/dev/tcm)
+# Requires patches/face_embedding.py + facenet.onnx + custom OpenCV 4.10.0 (or patches/face.py)
+face_recognition:
+  enabled: true
+  model_size: small
+  min_area: 400
+  min_score: 0.65
+  recognition_threshold: 0.85
+
+# Audio detection accelerated via YAMNet INT8 ONNX on ORT RVV 1.0 (~124 ms/chunk)
+# Requires patches/audio.py + models/yamnet_qdq_int8.onnx + models/yamnet_mel.npz
+audio:
+  enabled: true
+  min_volume: 500
+  listen:
+    - speech
+    - bark
+    - scream
+    - crying
+    - siren
+    - alarm
 
 record:
-  enabled: false
+  enabled: true
+  retain:
+    days: 1
+    mode: motion
 
 snapshots:
   enabled: true
@@ -36,7 +64,7 @@ snapshots:
 detect:
   width: 768
   height: 432
-  fps: 5
+  fps: 4
   enabled: true
 
 objects:
@@ -61,15 +89,24 @@ go2rtc:
 cameras:
   front_door:
     enabled: true
+    detect:
+      width: 1280
+      height: 720
+      fps: 4
     ffmpeg:
       inputs:
         - path: rtsp://127.0.0.1:8554/front_door_sub
           roles:
             - detect
+        - path: rtsp://127.0.0.1:8554/front_door
+          roles:
+            - record
+            - audio
     live:
       streams:
         front_door: front_door
         front_door_sub: front_door_sub
+
   backyard:
     enabled: true
     ffmpeg:
@@ -77,6 +114,10 @@ cameras:
         - path: rtsp://127.0.0.1:8554/backyard_sub
           roles:
             - detect
+        - path: rtsp://127.0.0.1:8554/backyard
+          roles:
+            - record
+            - audio
     live:
       streams:
         backyard: backyard
