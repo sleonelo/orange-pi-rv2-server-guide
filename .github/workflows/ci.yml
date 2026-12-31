@@ -42,8 +42,8 @@ jobs:
 
       - name: Secret hygiene check
         run: |
-          if grep -rnE 'github_pat_|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}' \
-            --exclude-dir=.git --exclude='*.onnx' --exclude='*.tflite' \
+          if grep -rnIE 'github_pat_|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}' \
+            --exclude-dir=.git --exclude-dir=__pycache__ --exclude='*.onnx' --exclude='*.tflite' \
             --exclude='*.so*' --exclude='*.ko' --exclude='*.whl' \
             --exclude='*.npz' --exclude='ci.yml' --exclude='test_repo.py' .; then
             echo "ERROR: Potential secret detected!"
